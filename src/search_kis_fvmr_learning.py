@@ -12,7 +12,8 @@ import json
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-from collections import defaultdict, Counter
+from collections import Counter
+import sys
 
 import numpy as np
 import pandas as pd
@@ -21,6 +22,7 @@ try:
     from .search_kis_fvmr_indexed import FVMRSearcher
     from .embedding import encode_text
     from .config import INDEX_DIR
+    from .llm_utils_ollama import translate_to_en
 except ImportError:
     # Fallback for direct script execution
     import sys
@@ -31,6 +33,7 @@ except ImportError:
     import search_kis_fvmr_indexed
     import embedding
     import config
+    from llm_utils_ollama import translate_to_en
     
     FVMRSearcher = search_kis_fvmr_indexed.FVMRSearcher
     encode_text = embedding.encode_text
@@ -50,23 +53,58 @@ class LearningFVMRSearcher(FVMRSearcher):
     def _load_learning_data(self) -> Dict:
         """Load historical learning data."""
         if LEARNING_DATA_FILE.exists():
-            with open(LEARNING_DATA_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        return {
-            'query_clicks': defaultdict(list),  # query -> [clicked_results]
-            'query_expansions': {},  # query -> better_query
-            'popular_results': defaultdict(int),  # video_frame -> click_count
-            'query_patterns': defaultdict(list),  # pattern -> successful_queries
+            try:
+                with open(LEARNING_DATA_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        else:
+            data = {}
+
+        # Normalize structure to plain dicts with expected keys
+        normalized = {
+            'query_clicks': {},          # query -> List[str]
+            'query_expansions': {},      # query -> str
+            'popular_results': {},       # frame_key -> int
+            'query_patterns': {},        # pattern -> List[str]
         }
+
+        if isinstance(data, dict):
+            qc = data.get('query_clicks', {})
+            qx = data.get('query_expansions', {})
+            pr = data.get('popular_results', {})
+            qp = data.get('query_patterns', {})
+
+            # Ensure correct types
+            if isinstance(qc, dict):
+                normalized['query_clicks'] = {str(k): list(v) for k, v in qc.items()}
+            if isinstance(qx, dict):
+                normalized['query_expansions'] = {str(k): str(v) for k, v in qx.items()}
+            if isinstance(pr, dict):
+                normalized['popular_results'] = {str(k): int(v) for k, v in pr.items()}
+            if isinstance(qp, dict):
+                normalized['query_patterns'] = {str(k): list(v) for k, v in qp.items()}
+
+        return normalized
     
     def _save_learning_data(self):
         """Save learning data to disk."""
         INDEX_DIR.mkdir(exist_ok=True)
+        # Make sure we're saving only JSON-serializable plain dicts
+        to_save = {
+            'query_clicks': {k: list(v) for k, v in self.learning_data.get('query_clicks', {}).items()},
+            'query_expansions': dict(self.learning_data.get('query_expansions', {})),
+            'popular_results': {k: int(v) for k, v in self.learning_data.get('popular_results', {}).items()},
+            'query_patterns': {k: list(v) for k, v in self.learning_data.get('query_patterns', {}).items()},
+        }
         with open(LEARNING_DATA_FILE, 'w', encoding='utf-8') as f:
-            json.dump(self.learning_data, f, indent=2, ensure_ascii=False)
+            json.dump(to_save, f, indent=2, ensure_ascii=False)
     
     def search_with_learning(self, query: str, top_k: int = 10, 
-                           use_learning: bool = True) -> List[Dict]:
+                           use_learning: bool = True,
+                           object_prior: bool = False,
+                           object_weight: float = 0.2,
+                           object_map_path: Optional[str] = None) -> List[Dict]:
         """Search với learning enhancements."""
         
         # 1. Query expansion từ learning
@@ -82,6 +120,18 @@ class LearningFVMRSearcher(FVMRSearcher):
         # 3. Rerank với learning data
         if use_learning:
             results = self._rerank_with_learning(query, results)
+
+        # 3b. Rerank theo object prior (nếu bật)
+        if object_prior:
+            try:
+                results = self.rerank_with_object_prior(
+                    query=query,
+                    results=results,
+                    weight=object_weight,
+                    object_map_path=object_map_path,
+                )
+            except Exception as e:
+                print(f"[ObjectPrior] Warning: {e}")
         
         # 4. Track session
         self.session_data.append({
@@ -115,11 +165,11 @@ class LearningFVMRSearcher(FVMRSearcher):
             frame_key = f"{result['video_id']}_{result['frame_idx']}"
             
             # Boost popular results
-            popularity_boost = self.learning_data['popular_results'].get(frame_key, 0) * 0.01
+            popularity_boost = self.learning_data.get('popular_results', {}).get(frame_key, 0) * 0.01
             
             # Boost results that were clicked for similar queries
             click_boost = 0
-            for clicked_frame in self.learning_data['query_clicks'].get(query.lower(), []):
+            for clicked_frame in self.learning_data.get('query_clicks', {}).get(query.lower(), []):
                 if clicked_frame == frame_key:
                     click_boost = 0.1
                     break
@@ -138,14 +188,17 @@ class LearningFVMRSearcher(FVMRSearcher):
         frame_key = f"{video_id}_{frame_idx}"
         
         # Track click
-        self.learning_data['query_clicks'][query_lower].append(frame_key)
-        self.learning_data['popular_results'][frame_key] += 1
+        self.learning_data.setdefault('query_clicks', {})
+        self.learning_data.setdefault('popular_results', {})
+        self.learning_data['query_clicks'].setdefault(query_lower, []).append(frame_key)
+        self.learning_data['popular_results'][frame_key] = self.learning_data['popular_results'].get(frame_key, 0) + 1
         
         print(f"[Learning] Recorded click: {query} → {frame_key}")
         self._save_learning_data()
     
     def record_query_expansion(self, original_query: str, better_query: str):
         """Record better query formulation."""
+        self.learning_data.setdefault('query_expansions', {})
         self.learning_data['query_expansions'][original_query.lower()] = better_query
         print(f"[Learning] Learned expansion: '{original_query}' → '{better_query}'")
         self._save_learning_data()
@@ -164,8 +217,9 @@ class LearningFVMRSearcher(FVMRSearcher):
             # For now, just reduce their popularity slightly
             for video_id, frame_idx in bad_results:
                 frame_key = f"{video_id}_{frame_idx}"
+                self.learning_data.setdefault('popular_results', {})
                 self.learning_data['popular_results'][frame_key] = max(
-                    0, self.learning_data['popular_results'][frame_key] - 1
+                    0, self.learning_data['popular_results'].get(frame_key, 0) - 1
                 )
         
         self._save_learning_data()
@@ -286,6 +340,11 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", "-i", action="store_true", help="Interactive mode with learning")
     parser.add_argument("--stats", action="store_true", help="Show learning stats")
     parser.add_argument("--no-learning", action="store_true", help="Disable learning features")
+    parser.add_argument("--auto-translate", action="store_true", help="Use Ollama to translate VI→EN and search the translated query")
+    # Object-aware reranker flags (align with indexed search CLI)
+    parser.add_argument("--object-prior", action="store_true", help="Enable object-aware reranking")
+    parser.add_argument("--object-weight", type=float, default=0.2, help="Weight for blending object prior with CLIP score (0..1)")
+    parser.add_argument("--object-map", type=str, default=None, help="Path to noun→OpenImages MID mapping JSON")
     
     args = parser.parse_args()
     
@@ -303,10 +362,21 @@ if __name__ == "__main__":
     if args.interactive:
         searcher.interactive_search_with_learning()
     elif args.query:
+        query_to_use = args.query
+        if args.auto_translate:
+            try:
+                q_en = translate_to_en(args.query)
+                if q_en and q_en.strip():
+                    query_to_use = q_en.strip()
+            except Exception:
+                query_to_use = args.query
         results = searcher.search_with_learning(
-            args.query, 
-            top_k=args.top, 
-            use_learning=not args.no_learning
+            query_to_use,
+            top_k=args.top,
+            use_learning=not args.no_learning,
+            object_prior=args.object_prior,
+            object_weight=args.object_weight,
+            object_map_path=args.object_map,
         )
         df = pd.DataFrame(results)
         df.to_csv(sys.stdout, index=False)

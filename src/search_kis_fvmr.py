@@ -23,6 +23,7 @@ from tqdm import tqdm
 try:
     from .config import CLIP_FEAT_DIR, MAP_CSV_DIR
     from .embedding import encode_text
+    from .llm_utils_ollama import translate_to_en
 except ImportError:
     # Fallback for direct script execution
     import sys
@@ -30,6 +31,7 @@ except ImportError:
     sys.path.append(str(Path(__file__).parent))
     from config import CLIP_FEAT_DIR, MAP_CSV_DIR
     from embedding import encode_text
+    from llm_utils_ollama import translate_to_en
 
 SUBSAMPLE = int(os.getenv("SEARCH_SUBSAMPLE", "0"))  # 0 = no subsample
 CACHE_DIR = Path("cache")
@@ -197,6 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--top", type=int, default=5, help="Number of results")
     parser.add_argument("--clear-cache", action="store_true", help="Clear cache and rebuild")
     parser.add_argument("--interactive", "-i", action="store_true", help="Interactive mode")
+    parser.add_argument("--auto-translate", action="store_true", help="Use Ollama to translate VI→EN and search both variants")
+    parser.add_argument("--plain-ids", action="store_true", help="Output only 'video_id,frame_idx' per line with no headers")
     
     args = parser.parse_args()
     
@@ -220,12 +224,25 @@ if __name__ == "__main__":
                 query = input("Query: ").strip()
                 if not query:
                     break
-                    
-                res = searcher.search(query, args.top)
-                print("\nResults:")
-                for r in res:
-                    print(f"  {r['rank']}. {r['video_id']} frame {r['frame_idx']} (score: {r['score']:.4f})")
-                print()
+                if args.auto_translate:
+                    try:
+                        q_en = translate_to_en(query)
+                        queries = [query]
+                        if q_en and q_en.strip():
+                            queries.append(q_en.strip())
+                        res = searcher.search_multi(queries, args.top)
+                    except Exception:
+                        res = searcher.search(query, args.top)
+                else:
+                    res = searcher.search(query, args.top)
+                if args.plain_ids:
+                    for r in res:
+                        print(f"{r['video_id']},{r['frame_idx']}")
+                else:
+                    print("\nResults:")
+                    for r in res:
+                        print(f"  {r['rank']}. {r['video_id']} frame {r['frame_idx']} (score: {r['score']:.4f})")
+                    print()
                 
             except KeyboardInterrupt:
                 break
@@ -233,5 +250,19 @@ if __name__ == "__main__":
         print("Goodbye!")
     else:
         # Single query mode
-        res = searcher.search(args.query, args.top)
-        pd.DataFrame(res).to_csv(sys.stdout, index=False)
+        if args.auto_translate:
+            try:
+                q_en = translate_to_en(args.query)
+                queries = [args.query]
+                if q_en and q_en.strip():
+                    queries.append(q_en.strip())
+                res = searcher.search_multi(queries, args.top)
+            except Exception:
+                res = searcher.search(args.query, args.top)
+        else:
+            res = searcher.search(args.query, args.top)
+        if args.plain_ids:
+            for r in res:
+                print(f"{r['video_id']},{r['frame_idx']}")
+        else:
+            pd.DataFrame(res).to_csv(sys.stdout, index=False)

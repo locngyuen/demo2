@@ -15,7 +15,7 @@
 
 # from .config import FAISS_INDEX_FILE, METADATA_FILE
 # from .embedding import encode_text
-# 
+# from .llm_utils_ollama import translate_to_en
 
 # class KISSearcher:
 #     def __init__(self):
@@ -172,11 +172,24 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--query", required=True, help="Text query")
     parser.add_argument("--top", type=int, default=5, help="Top-K results to show")
     parser.add_argument("--output", type=Path, default=None, help="Optional CSV output path")
+    parser.add_argument("--auto-translate", action="store_true", help="Use Ollama to translate VI→EN and search both variants")
     args = parser.parse_args(args=argv)
 
     searcher = KISSearcher()
 
-    results = searcher.search(args.query, args.top)
+    # If auto-translate is enabled, search with both VI and EN variants
+    if args.auto_translate:
+        try:
+            q_en = translate_to_en(args.query)
+            queries = [args.query]
+            if q_en and q_en.strip():
+                queries.append(q_en.strip())
+            results = searcher.search_multi(queries, args.top)
+        except Exception:
+            # Fallback to original behavior on any translation error
+            results = searcher.search(args.query, args.top)
+    else:
+        results = searcher.search(args.query, args.top)
 
     df = pd.DataFrame(results)
     if args.output:
